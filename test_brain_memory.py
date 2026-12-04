@@ -1,8 +1,11 @@
 import tempfile
+import sqlite3
+import threading
 import unittest
 from pathlib import Path
 
-from brain_memory import BrainMemory
+from brain_memory import BrainMemory, DigitalBrain
+from digital_brain_cli import IdleConsolidator
 
 
 class BrainMemoryTests(unittest.TestCase):
@@ -57,6 +60,109 @@ class BrainMemoryTests(unittest.TestCase):
             brain.remember_document("CAFÉ neurons", "note")
             self.assertEqual(len(brain.recall("café")), 1)
             self.assertEqual(len(brain.remember_document("abcdefghij", "long", 3)), 4)
+
+
+class DigitalBrainTests(unittest.TestCase):
+    def test_messages_are_stored_and_recalled_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "brain.db"
+            with DigitalBrain(path) as brain:
+                first = brain.process_message("I planted tomatoes yesterday.", source="chat 1")
+                self.assertIsNotNone(first.stored_memory_id)
+                self.assertEqual(first.direct_memories, ())
+            with DigitalBrain(path) as brain:
+                result = brain.process_message("What about the tomatoes?", remember=False)
+                self.assertEqual(result.direct_memories[0].memory.id, first.stored_memory_id)
+                self.assertIsNone(result.stored_memory_id)
+                self.assertEqual(len(brain.memory.list_memories()), 1)
+
+    def test_associated_memory_is_retrieved_from_shared_features(self):
+        with DigitalBrain(":memory:") as brain:
+            first = brain.process_message("Tomatoes need garden sunlight.")
+            second = brain.process_message("Garden sunlight helps flowers.")
+            result = brain.process_message("tomatoes", remember=False)
+            self.assertEqual(result.direct_memories[0].memory.id, first.stored_memory_id)
+            self.assertEqual(result.associated_memories[0].memory.id, second.stored_memory_id)
+            self.assertEqual(result.associated_memories[0].linked_to, first.stored_memory_id)
+            self.assertIn("Associated memories", result.text)
+            self.assertTrue(brain.memory.forget(second.stored_memory_id))
+            self.assertEqual(brain.process_message("tomatoes", remember=False).associated_memories, ())
+
+    def test_working_memory_is_bounded_and_invalid_input_does_not_store(self):
+        with DigitalBrain(":memory:", working_memory_size=2) as brain:
+            brain.process_message("one")
+            brain.process_message("two")
+            brain.process_message("three", remember=False)
+            self.assertEqual(brain.working_memory, ("two", "three"))
+            self.assertEqual(len(brain.memory.list_memories()), 2)
+            with self.assertRaises(ValueError):
+                brain.process_message("  ")
+            with self.assertRaises(ValueError):
+                brain.process_message("valid text", source="")
+            self.assertEqual(brain.working_memory, ("two", "three"))
+            self.assertEqual(len(brain.memory.list_memories()), 2)
+
+    def test_old_database_is_indexed_and_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "old.db"
+            with sqlite3.connect(path) as db:
+                db.execute(
+                    """CREATE TABLE memories (
+                        id INTEGER PRIMARY KEY, kind TEXT NOT NULL, source TEXT NOT NULL,
+                        text TEXT NOT NULL, created_at TEXT NOT NULL
+                    )"""
+                )
+                db.executemany(
+                    "INSERT INTO memories VALUES (?, ?, ?, ?, ?)",
+                    [
+                        (1, "document", "old", "Tomatoes need garden sunlight.", "2024"),
+                        (2, "document", "old", "Garden sunlight helps flowers.", "2024"),
+                    ],
+                )
+            with DigitalBrain(path) as brain:
+                result = brain.process_message("tomatoes", remember=False)
+                self.assertEqual(result.direct_memories[0].memory.id, 1)
+                self.assertEqual(result.associated_memories[0].memory.id, 2)
+            with DigitalBrain(path) as brain:
+                self.assertEqual(len(brain.memory.list_memories()), 2)
+                self.assertEqual(len(brain.process_message("tomatoes", remember=False).associated_memories), 1)
+
+    def test_idle_consolidation_restores_links_without_changing_content(self):
+        with BrainMemory(":memory:") as memory:
+            first = memory.remember_message("Tomatoes need garden sunlight.")
+            second = memory.remember_message("Garden sunlight helps flowers.")
+            before = memory.list_memories()
+            with memory._connection:
+                memory._connection.execute("DELETE FROM memory_links")
+            cursor = memory.consolidate(limit=1)
+            self.assertEqual(cursor, first)
+            self.assertEqual(memory.associated(memory.recall("tomatoes"))[0].memory.id, second)
+            self.assertEqual(memory.list_memories(), before)
+            self.assertEqual(memory.consolidate(after_id=cursor, limit=1), second)
+            self.assertEqual(memory.consolidate(after_id=second), 0)
+
+    def test_background_worker_runs_and_stops(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "brain.db"
+            with BrainMemory(path) as memory:
+                first = memory.remember_message("Tomatoes need garden sunlight.")
+                second = memory.remember_message("Garden sunlight helps flowers.")
+                with memory._connection:
+                    memory._connection.execute("DELETE FROM memory_links")
+                worker = IdleConsolidator(path, interval=0.01)
+                worker.start()
+                try:
+                    deadline = threading.Event()
+                    for _ in range(100):
+                        if memory.associated(memory.recall("tomatoes")):
+                            break
+                        deadline.wait(0.01)
+                    self.assertEqual(memory.associated(memory.recall("tomatoes"))[0].memory.id, second)
+                    self.assertEqual(memory.list_memories()[0].id, first)
+                finally:
+                    worker.stop()
+                self.assertIsNone(worker.error)
+                self.assertGreater(worker.cycles_completed, 0)
 
 
 if __name__ == "__main__":
