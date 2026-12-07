@@ -39,6 +39,45 @@ class BrainMemoryTests(unittest.TestCase):
             self.assertFalse(brain.forget(memory_id))
             self.assertEqual(brain.recall("ocean"), [])
 
+    def test_recall_uses_one_snapshot_during_concurrent_delete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "memory.db"
+            with sqlite3.connect(database) as connection:
+                connection.execute("PRAGMA journal_mode = WAL")
+            with BrainMemory(database) as brain:
+                memory_id = brain.remember_message("unique snapshot words")
+                writer = sqlite3.connect(database)
+                writer.execute("PRAGMA foreign_keys = ON")
+
+                def delete_before_frequency_read(statement):
+                    if statement.startswith("SELECT term, COUNT(*) FROM memory_terms"):
+                        writer.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+                        writer.commit()
+
+                brain._connection.set_trace_callback(delete_before_frequency_read)
+                try:
+                    matches = brain.recall("unique")
+                finally:
+                    brain._connection.set_trace_callback(None)
+                    writer.close()
+                self.assertEqual([match.memory.id for match in matches], [memory_id])
+
+    def test_recall_preserves_caller_transaction(self):
+        with BrainMemory(":memory:") as brain:
+            brain.remember_message("unique snapshot words")
+            brain._connection.execute("CREATE TABLE caller_work (value TEXT)")
+            brain._connection.execute("BEGIN")
+            brain._connection.execute("INSERT INTO caller_work VALUES ('pending')")
+            try:
+                self.assertEqual(len(brain.recall("unique")), 1)
+                self.assertTrue(brain._connection.in_transaction)
+                self.assertEqual(
+                    brain._connection.execute("SELECT value FROM caller_work").fetchone()[0],
+                    "pending",
+                )
+            finally:
+                brain._connection.rollback()
+
     def test_text_file_import_and_invalid_input(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "notes.txt"

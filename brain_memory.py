@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import math
@@ -233,8 +234,23 @@ class BrainMemory:
             cursor = self._connection.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
         return cursor.rowcount > 0
 
+    @contextmanager
+    def _read_snapshot(self):
+        self._connection.execute("SAVEPOINT recall_snapshot")
+        try:
+            yield
+        except BaseException:
+            self._connection.execute("ROLLBACK TO recall_snapshot")
+            raise
+        finally:
+            self._connection.execute("RELEASE recall_snapshot")
+
     def recall(self, query: str, limit: int = 5) -> list[MemoryMatch]:
         """Rank stored memories by TF-IDF cosine similarity with the query."""
+        with self._read_snapshot():
+            return self._recall(query, limit)
+
+    def _recall(self, query: str, limit: int) -> list[MemoryMatch]:
         if limit < 1:
             raise ValueError("limit must be positive")
         query_terms = _terms(query)
